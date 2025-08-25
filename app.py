@@ -1,6 +1,9 @@
 import uuid
 import atexit
 import shutil
+import threading
+import time
+import os
 from pathlib import Path
 from typing import Optional, List, Dict
 from datetime import datetime as dt
@@ -16,13 +19,14 @@ from utils.text_translator import get_text_translated
 from utils.audio_generator import generate_audio, list_voices, AUDIO_DIR
 from utils.language_detector import detect_language, LANGUAGE_CODES, LANGUAGE_NAMES, TTS_LOCALES
 from utils.logger import logger
+from config import CLEANUP_CONFIG, DIRECTORIES
 
 # 存储临时文件路径的全局变量
 TEMP_FILE_PATH: Optional[Path] = None
 
 # 临时目录 导出目录
-TEMP_DIR = "temp"
-EXPORT_DIR = "exports"
+TEMP_DIR = DIRECTORIES["temp"]
+EXPORT_DIR = DIRECTORIES["exports"]
 
 # 存储当前的UUID
 CURRENT_UUID: str = ""
@@ -63,6 +67,107 @@ def cleanup_temp_files():
     except Exception as e:
         logger.error(f"清理临时文件时出错: {e}")
 
+def get_directory_size(directory):
+    """
+    获取目录大小（MB）
+    """
+    total_size = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(directory):
+            for filename in filenames:
+                filepath = os.path.join(dirpath, filename)
+                if os.path.exists(filepath):
+                    total_size += os.path.getsize(filepath)
+    except Exception as e:
+        logger.error(f"计算目录大小时出错: {e}")
+    return total_size / (1024 * 1024)  # 转换为MB
+
+def cleanup_old_files(max_age_hours=None):
+    """
+    清理超过指定时间的文件
+    """
+    if max_age_hours is None:
+        max_age_hours = CLEANUP_CONFIG["max_file_age_hours"]
+        
+    try:
+        current_time = time.time()
+        max_age_seconds = max_age_hours * 3600
+        cleaned_files = 0
+        
+        # 清理temp目录中的旧文件
+        temp_dir = Path(TEMP_DIR)
+        if temp_dir.exists():
+            for file_path in temp_dir.iterdir():
+                if file_path.is_file():
+                    file_age = current_time - file_path.stat().st_mtime
+                    if file_age > max_age_seconds:
+                        file_path.unlink()
+                        cleaned_files += 1
+                        logger.info(f"删除旧临时文件: {file_path}")
+        
+        # 清理audios目录中的旧文件夹
+        audio_dir = Path(AUDIO_DIR)
+        if audio_dir.exists():
+            for folder_path in audio_dir.iterdir():
+                if folder_path.is_dir():
+                    folder_age = current_time - folder_path.stat().st_mtime
+                    if folder_age > max_age_seconds:
+                        shutil.rmtree(folder_path)
+                        cleaned_files += 1
+                        logger.info(f"删除旧音频文件夹: {folder_path}")
+        
+        # 检查磁盘使用量，如果超过限制则强制清理更多文件
+        total_size = get_directory_size(TEMP_DIR) + get_directory_size(AUDIO_DIR)
+        if total_size > CLEANUP_CONFIG["max_disk_usage_mb"]:
+            logger.warning(f"磁盘使用量超过限制 ({total_size:.2f}MB)，执行强制清理")
+            cleanup_temp_files()  # 清理所有文件
+            
+        if cleaned_files > 0:
+            logger.info(f"定期清理完成，删除了 {cleaned_files} 个文件/文件夹")
+                        
+    except Exception as e:
+        logger.error(f"清理旧文件时出错: {e}")
+
+def cleanup_current_session():
+    """
+    清理当前会话的文件
+    """
+    try:
+        global TEMP_FILE_PATH, CURRENT_UUID
+        
+        # 清理当前临时文件
+        if TEMP_FILE_PATH and TEMP_FILE_PATH.exists():
+            TEMP_FILE_PATH.unlink()
+            logger.info(f"删除当前临时文件: {TEMP_FILE_PATH}")
+        
+        # 清理当前音频文件夹
+        if CURRENT_UUID:
+            audio_folder = Path(AUDIO_DIR) / CURRENT_UUID
+            if audio_folder.exists():
+                shutil.rmtree(audio_folder)
+                logger.info(f"删除当前音频文件夹: {audio_folder}")
+                
+    except Exception as e:
+        logger.error(f"清理当前会话文件时出错: {e}")
+
+# 定期清理任务
+def periodic_cleanup():
+    """
+    定期清理旧文件的后台任务
+    """
+    while True:
+        try:
+            time.sleep(CLEANUP_CONFIG["cleanup_interval_seconds"])
+            cleanup_old_files()
+        except Exception as e:
+            logger.error(f"定期清理任务出错: {e}")
+
+# 启动后台清理任务（如果启用）
+if CLEANUP_CONFIG["enable_periodic_cleanup"]:
+    cleanup_thread = threading.Thread(target=periodic_cleanup, daemon=True)
+    cleanup_thread.start()
+    logger.info("后台清理任务已启动")
+
 # 注册程序退出时的清理函数
 atexit.register(cleanup_temp_files)
 
@@ -71,6 +176,10 @@ async def read_root(request: Request):
     """
     根路由，返回工具介绍和文件上传页面
     """
+    # 清理上一次会话的文件（如果启用）
+    if CLEANUP_CONFIG["cleanup_on_home_visit"]:
+        cleanup_current_session()
+    
     # 清理全局变量
     global TEMP_FILE_PATH, CURRENT_UUID
     TEMP_FILE_PATH = None
@@ -211,6 +320,77 @@ async def generate(request: Request, text: str = Form(...), voice: str = Form(..
             "text": text,
             "error": f"生成过程中发生错误: {str(e)}"
         })
+
+@app.post("/cleanup")
+async def cleanup_session():
+    """
+    清理当前会话的临时文件
+    """
+    try:
+        cleanup_current_session()
+        return {"status": "success", "message": "会话文件已清理"}
+    except Exception as e:
+        logger.error(f"清理会话文件时出错: {e}")
+        return {"status": "error", "message": str(e)}
+
+@app.get("/admin/status")
+async def get_system_status():
+    """
+    获取系统状态和文件使用情况
+    """
+    try:
+        temp_size = get_directory_size(TEMP_DIR)
+        audio_size = get_directory_size(AUDIO_DIR)
+        export_size = get_directory_size(EXPORT_DIR)
+        
+        temp_files = len(list(Path(TEMP_DIR).iterdir())) if Path(TEMP_DIR).exists() else 0
+        audio_folders = len(list(Path(AUDIO_DIR).iterdir())) if Path(AUDIO_DIR).exists() else 0
+        
+        return {
+            "status": "success",
+            "disk_usage": {
+                "temp_size_mb": round(temp_size, 2),
+                "audio_size_mb": round(audio_size, 2),
+                "export_size_mb": round(export_size, 2),
+                "total_size_mb": round(temp_size + audio_size + export_size, 2)
+            },
+            "file_counts": {
+                "temp_files": temp_files,
+                "audio_folders": audio_folders
+            },
+            "config": CLEANUP_CONFIG
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+@app.post("/admin/cleanup")
+async def force_cleanup():
+    """
+    强制清理所有临时文件
+    """
+    try:
+        cleanup_temp_files()
+        return {"status": "success", "message": "所有临时文件已清理"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+@app.post("/admin/cleanup-old")
+async def cleanup_old():
+    """
+    清理旧文件
+    """
+    try:
+        cleanup_old_files()
+        return {"status": "success", "message": "旧文件清理完成"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_page(request: Request):
+    """
+    管理页面
+    """
+    return templates.TemplateResponse("admin.html", {"request": request})
 
 @app.get("/voices")
 async def get_voices(locale: str = "en-US"):
